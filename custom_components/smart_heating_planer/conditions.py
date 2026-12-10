@@ -1,14 +1,14 @@
-"""Bedingungen: Entity-Zustand schaltet das Thermostat auf Manuell/Aus, optional mit Boost.
+"""Conditions: entity state switches the thermostat to manual/off, optionally with boost.
 
-Eine Bedingung gehört zu genau einem Thermostat. Ist sie erfüllt, wird das
-Thermostat auf den gewählten Modus (Manuell mit Temperatur oder Aus) gestellt
-und auf Wunsch Boost gestartet. Mit ``revert`` stellt die Integration den
-vorherigen Zustand (Modus, Preset, Solltemperatur, Boost) wieder her, sobald
-die Bedingung nicht mehr erfüllt ist.
+A condition belongs to exactly one thermostat. When it is met, the thermostat
+is set to the chosen mode (manual with temperature, or off) and boost is
+started if requested. With ``revert`` the integration restores the previous
+state (mode, preset, target temperature, boost) as soon as the condition
+is no longer met.
 
-Gearbeitet wird zustandsbasiert: Für jede Regel ist gespeichert, ob sie gerade
-aktiv ist. Nach einem Neustart wird nur nachgezogen, was sich wirklich geändert
-hat. ``unavailable``/``unknown`` ändern nichts.
+Work is state-based: for each rule it is stored whether it is currently
+active. After a restart only what has actually changed is caught up.
+``unavailable``/``unknown`` change nothing.
 """
 
 from __future__ import annotations
@@ -36,19 +36,19 @@ _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
 STORAGE_KEY = f"{DOMAIN}.conditions"
 
-# Manche Sensoren (z. B. ein Kontaktsensor nach Batteriewechsel, oder GPS-Tracker
-# beim Routenwechsel) wechseln für ein paar Sekunden hin und her ("Flattern"), bevor
-# sie sich auf einen Wert einpendeln. Ohne Verzögerung schaltet jeder einzelne
-# Wechsel sofort das Thermostat um – reagiert der Zigbee-/Cloud-Umweg darauf langsamer
-# als das Flattern selbst, kommt die verzögerte Bestätigung an, wenn die Bedingung
-# längst wieder anders aussieht, und das Thermostat bleibt in einem falschen Zustand
-# hängen. Deshalb wird erst reagiert, wenn ein Wert diese Zeit lang stabil geblieben ist.
+# Some sensors (e.g. a contact sensor after a battery change, or a GPS tracker
+# when changing route) flip back and forth for a few seconds ("flapping") before
+# settling on a value. Without a delay, every single change immediately switches the
+# thermostat – if the Zigbee/cloud round trip reacts more slowly than the flapping itself,
+# the delayed confirmation arrives when the condition has long since changed again and the
+# thermostat gets stuck in the wrong state. So a rule is only evaluated once its
+# trigger has stayed stable for this long.
 DEBOUNCE_SECONDS = 10
 
 OPERATORS = ("eq", "ne", "gt", "lt")
 MODES = ("manual", "off")
 _INVALID = (STATE_UNAVAILABLE, STATE_UNKNOWN)
-# Presets, die "läuft nach Plan" bedeuten – dann wird beim Zurücksetzen keine Temperatur gesetzt
+# Presets meaning "runs on schedule" – no temperature is set on reset for these
 _PLAN_PRESETS = ("programming", "schedule", "auto", "program")
 
 
@@ -74,27 +74,27 @@ def condition_met(rule: dict[str, Any], state: State) -> bool:
 
 
 def validate_rule(data: dict[str, Any]) -> dict[str, Any]:
-    """Bereinigt eine Regel aus dem Frontend, wirft ValueError bei Unsinn."""
+    """Sanitizes a rule from the frontend, raises ValueError on nonsense."""
     climate = str(data.get("climate", ""))
     entity = str(data.get("entity", ""))
     if not climate.startswith("climate."):
-        raise ValueError("Thermostat fehlt")
+        raise ValueError("srv_thermostat_missing")
     if "." not in entity or entity == climate:
-        raise ValueError("Entity für die Bedingung fehlt")
+        raise ValueError("srv_entity_missing")
     operator = data.get("operator", "eq")
     if operator not in OPERATORS:
-        raise ValueError("Unbekannter Vergleich")
+        raise ValueError("srv_unknown_operator")
     value = str(data.get("value", "")).strip()
     if not value:
-        raise ValueError("Wert für die Bedingung fehlt")
+        raise ValueError("srv_value_missing")
     if operator in ("gt", "lt") and _to_float(value) is None:
-        raise ValueError("Für größer/kleiner muss der Wert eine Zahl sein")
+        raise ValueError("srv_value_not_number")
     mode = data.get("mode", "manual")
     if mode not in MODES:
-        raise ValueError("Unbekannter Modus")
+        raise ValueError("srv_unknown_mode")
     temperature = _to_float(data.get("temperature"))
     if mode == "manual" and temperature is None:
-        raise ValueError("Temperatur fehlt")
+        raise ValueError("srv_temperature_missing")
     return {
         "id": str(data.get("id") or uuid.uuid4().hex[:12]),
         "climate": climate,
@@ -110,26 +110,26 @@ def validate_rule(data: dict[str, Any]) -> dict[str, Any]:
 
 
 class ConditionManager:
-    """Speichert die Bedingungen, beobachtet ihre Entities und schaltet die Thermostate."""
+    """Stores the conditions, watches their entities and switches the thermostats."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self._store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self.rules: list[dict[str, Any]] = []
-        # Laufzeitzustand, wird mitgespeichert:
-        #   active:    climate → [rule_id, …] in Aktivierungsreihenfolge
-        #   snapshots: climate → Zustand vor der ersten aktiven Bedingung
+        # Runtime state, persisted as well:
+        #   active:    climate → [rule_id, …] in activation order
+        #   snapshots: climate → state before the first active condition
         self._active: dict[str, list[str]] = {}
         self._snapshots: dict[str, dict[str, Any]] = {}
         self._unsub_track: CALLBACK_TYPE | None = None
         self._unsub_start: CALLBACK_TYPE | None = None
         self._listeners: set[Callable[[], None]] = set()
         self._debounce: dict[str, CALLBACK_TYPE] = {}
-        # Globale Pause für Bedingungen, die das Einschalten der Heizung verhindern
-        # (mode="off", z. B. "niemand zuhause → Aus") – betrifft alle Thermostate.
+        # Global pause for conditions that prevent the heating from turning on
+        # (mode="off", e.g. "nobody home → off") – affects all thermostats.
         self._override = False
 
-    # ---------- Lebenszyklus ----------
+    # ---------- Lifecycle ----------
 
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
@@ -185,7 +185,7 @@ class ConditionManager:
         }
 
     def _enabled(self, rule: dict[str, Any]) -> bool:
-        """Ob eine Regel aktuell wirken darf – berücksichtigt den globalen Override."""
+        """Whether a rule may currently take effect – takes the global override into account."""
         if not rule.get("enabled", True):
             return False
         if self._override and rule["mode"] == "off":
@@ -193,11 +193,11 @@ class ConditionManager:
         return True
 
     async def async_set_override(self, value: bool) -> None:
-        """Pausiert (bzw. reaktiviert) alle Bedingungen, die die Heizung ausschalten (mode='off').
+        """Pauses (or re-enables) all conditions that switch the heating off (mode='off').
 
-        Beim Pausieren wird nicht einfach der Zustand von vor der Bedingung wiederhergestellt
-        (der könnte selbst schon "aus" gewesen sein, z. B. nach einem Neustart) – stattdessen
-        geht das Thermostat gezielt auf Plan, damit die Heizung wirklich wieder anspringt.
+        When pausing, the state from before the condition is not simply restored
+        (it could itself already have been "off", e.g. after a restart) – instead the
+        thermostat is deliberately set to schedule so the heating really starts again.
         """
         if value == self._override:
             return
@@ -224,33 +224,43 @@ class ConditionManager:
         await self._evaluate_all()
 
     async def _set_plan(self, climate: str) -> None:
-        """Stellt ein Thermostat auf Plan/Auto – unabhängig davon, ob es Presets oder hvac_mode nutzt."""
+        """Sets a thermostat to schedule/auto – regardless of whether it uses presets or hvac_mode.
+
+        A thermostat that an "off" condition switched off can still report its schedule
+        preset, so the preset alone would leave it off – it has to be turned on as well.
+        """
         st = self.hass.states.get(climate)
         if st is None:
             return
         presets = st.attributes.get("preset_modes") or []
         hvac_modes = st.attributes.get("hvac_modes") or []
         preset = next((p for p in _PLAN_PRESETS if p in presets), None)
-        if preset:
-            if st.attributes.get("preset_mode") != preset:
-                await self._call("climate", "set_preset_mode", {"entity_id": climate, "preset_mode": preset})
-        elif "auto" in hvac_modes and st.state != "auto":
-            await self._call("climate", "set_hvac_mode", {"entity_id": climate, "hvac_mode": "auto"})
+        hvac_mode = None
+        if st.state == "off":
+            hvac_mode = next((m for m in ("auto", "heat") if m in hvac_modes), None)
+        elif not preset and "auto" in hvac_modes and st.state != "auto":
+            hvac_mode = "auto"
+        if hvac_mode:
+            await self._call("climate", "set_hvac_mode", {"entity_id": climate, "hvac_mode": hvac_mode})
+        # Turning the thermostat on can make the device fall back to another preset (and its
+        # state updates asynchronously), so after that the schedule preset is always re-sent.
+        if preset and (hvac_mode or st.attributes.get("preset_mode") != preset):
+            await self._call("climate", "set_preset_mode", {"entity_id": climate, "preset_mode": preset})
 
     def _track(self) -> None:
         if self._unsub_track:
             self._unsub_track()
             self._unsub_track = None
-        # Auslöser-Entities der Regeln UND die Thermostate aktiver Bedingungen – letztere,
-        # damit ein manuelles Übersteuern während einer aktiven Bedingung sofort erkannt
-        # und zurückgeschaltet wird, statt bis zum nächsten Auslöser-Wechsel zu warten.
+        # Trigger entities of the rules AND the thermostats of active conditions – the latter
+        # so that a manual override during an active condition is detected immediately
+        # and reverted, instead of waiting for the next trigger change.
         entities = sorted(
             {r["entity"] for r in self.rules if self._enabled(r)} | set(self._active.keys())
         )
         if entities:
             self._unsub_track = async_track_state_change_event(self.hass, entities, self._on_state)
 
-    # ---------- Änderungen aus dem Frontend ----------
+    # ---------- Changes from the frontend ----------
 
     async def async_save_rule(self, data: dict[str, Any]) -> dict[str, Any]:
         rule = validate_rule(data)
@@ -259,7 +269,7 @@ class ConditionManager:
         old = next((r for r in self.rules if r["id"] == rule["id"]), None)
         if old:
             self.rules[self.rules.index(old)] = rule
-            # Thermostat gewechselt oder deaktiviert: alte Regel sauber beenden
+            # Thermostat switched or deactivated: cleanly end the old rule
             if self._is_active(old) and (old["climate"] != rule["climate"] or not rule["enabled"]):
                 await self._deactivate(old)
         else:
@@ -281,13 +291,13 @@ class ConditionManager:
         self._track()
         self._save()
 
-    # ---------- Auswertung ----------
+    # ---------- Evaluation ----------
 
     def _is_active(self, rule: dict[str, Any]) -> bool:
         return rule["id"] in self._active.get(rule["climate"], [])
 
     async def _evaluate_all(self) -> None:
-        # Regeln, deren Thermostat verschwunden ist oder die gelöscht wurden, aufräumen
+        # Clean up rules whose thermostat has disappeared or that were deleted
         known = {r["id"] for r in self.rules}
         for climate, ids in list(self._active.items()):
             self._active[climate] = [i for i in ids if i in known]
@@ -309,10 +319,10 @@ class ConditionManager:
 
     @callback
     def _debounced_evaluate(self, rule: dict[str, Any]) -> None:
-        """Wertet eine Regel erst aus, wenn ihr Auslöser diese Zeit lang stabil blieb.
+        """Evaluates a rule only once its trigger has stayed stable for DEBOUNCE_SECONDS.
 
-        Verhindert, dass kurzes Flattern (Wackelkontakt, GPS-Sprung) das Thermostat
-        mitten in einem noch nicht bestätigten Befehl umschaltet – siehe DEBOUNCE_SECONDS.
+        Prevents brief flapping (loose contact, GPS jump) from switching the thermostat
+        in the middle of a command that has not yet been confirmed – see DEBOUNCE_SECONDS.
         """
         if cancel := self._debounce.pop(rule["id"], None):
             cancel()
@@ -325,11 +335,11 @@ class ConditionManager:
         self._debounce[rule["id"]] = async_call_later(self.hass, DEBOUNCE_SECONDS, _fire)
 
     async def _enforce(self, climate: str) -> None:
-        """Erzwingt die zuletzt aktivierte Bedingung erneut, falls sie manuell übersteuert wurde.
+        """Re-enforce the most recently activated condition if it was manually overridden.
 
-        _apply() ändert nur, was tatsächlich abweicht – ist der Zustand schon korrekt
-        (z. B. weil dieser Aufruf selbst die Änderung ausgelöst hat), passiert nichts,
-        die Kette bricht also sofort ab.
+        _apply() only changes what actually differs – if the state is already correct
+        (e.g. because this very call triggered the change), nothing happens,
+        so the chain stops immediately.
         """
         ids = self._active.get(climate)
         if not ids:
@@ -378,7 +388,7 @@ class ConditionManager:
             self._track()
         self._save()
         if remaining:
-            # Eine andere Bedingung für dasselbe Thermostat gilt noch – die übernimmt
+            # Another condition for the same thermostat is still active – it takes over
             if rule.get("boost") and not remaining[-1].get("boost"):
                 await self._set_boost(climate, False)
             await self._apply(remaining[-1])
@@ -386,7 +396,7 @@ class ConditionManager:
             _LOGGER.info("Bedingung %s nicht mehr erfüllt – stelle %s wieder her", rule["id"], climate)
             await self._restore(climate, snapshot, boost_was_set=rule.get("boost", False))
 
-    # ---------- Thermostat schalten ----------
+    # ---------- Switching the thermostat ----------
 
     def _snapshot(self, climate: str) -> dict[str, Any]:
         st = self.hass.states.get(climate)
@@ -418,7 +428,7 @@ class ConditionManager:
             if "off" in hvac_modes and st.state != "off":
                 await self._call("climate", "set_hvac_mode", {"entity_id": climate, "hvac_mode": "off"})
             return
-        # Manuell: Moes & Co. über Preset "manual", Sonoff & Co. über hvac_mode "heat"
+        # Manual: Moes & co. via preset "manual", Sonoff & co. via hvac_mode "heat"
         if "manual" in presets:
             if st.attributes.get("preset_mode") != "manual":
                 await self._call("climate", "set_preset_mode", {"entity_id": climate, "preset_mode": "manual"})
@@ -443,12 +453,12 @@ class ConditionManager:
         state = snap.get("state")
         if state in hvac_modes and state != st.state:
             await self._call("climate", "set_hvac_mode", {"entity_id": climate, "hvac_mode": state})
-        # Nur bei manuellem Betrieb die alte Solltemperatur zurück – im Plan-Modus gibt der Plan sie vor
+        # Restore the old target temperature only in manual operation – in schedule mode the schedule dictates it
         manual = state not in ("auto", "off", None) and (preset or "") not in _PLAN_PRESETS
         if manual and snap.get("temperature") is not None:
             await self._call("climate", "set_temperature", {"entity_id": climate, "temperature": snap["temperature"]})
 
-    # Boost wie in der Karte: Schalter (Moes …), Auswahl "temporary mode" (Sonoff) oder Preset "boost"
+    # Boost as in the card: switch (Moes …), select "temporary mode" (Sonoff) or preset "boost"
     def _boost(self, climate: str) -> dict[str, str] | None:
         states = self.hass.states
         registry = er.async_get(self.hass)
